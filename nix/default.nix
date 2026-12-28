@@ -54,8 +54,9 @@ python3Packages.buildPythonPackage {
   installPhase = ''
     mkdir -p $out/share/asus-dialpad-driver
 
-    # Copy the driver script
+    # Copy the driver script and shared/configuration modules
     install -Dm755 dialpad.py $out/share/asus-dialpad-driver/dialpad.py
+    install -Dm644 dialpad_shared.py dialpad_ring.py dialpad_settings.py $out/share/asus-dialpad-driver/
 
     # Copy the layout detection and its tables
     install -Dm644 -t $out/share/asus-dialpad-driver layout_detection.py laptop_dialpad_layouts laptop_touchpad_dialpad_layouts.csv

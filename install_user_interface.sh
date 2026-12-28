@@ -33,8 +33,28 @@ case "$RESPONSE" in [yY][eE][sS]|[yY])
 
     USER_INTERFACE=1
 
-    sudo install dialpad_ui.py "$INSTALL_DIR_PATH"
+    sudo install dialpad_ui.py dialpad_ring.py dialpad_shared.py dialpad_settings.py "$INSTALL_DIR_PATH"
     sudo chown -R $USER "$INSTALL_DIR_PATH"
+
+    mkdir -p "$HOME/.local/share/applications"
+    cat > "$HOME/.local/share/applications/asus-dialpad-settings.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ASUS DialPad Settings
+Name[ru]=Настройки ASUS DialPad
+Comment=Configure the DialPad ring, gestures and shortcuts
+Comment[ru]=Настройка кольца, жестов и шорткатов DialPad
+Exec=env QT_QPA_PLATFORM=xcb $INSTALL_DIR_PATH/.env/bin/python3 $INSTALL_DIR_PATH/dialpad_settings.py --config-dir $CONFIG_FILE_DIR_PATH
+Icon=input-tablet
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=asus;dialpad;ring;touchpad;shortcuts;
+StartupNotify=true
+EOF
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$HOME/.local/share/applications" || true
+    fi
 
     echo
 

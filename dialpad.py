@@ -22,7 +22,7 @@ except:
 
 from xkbcommon import xkb
 from libevdev import EV_ABS, EV_KEY, EV_REL, EV_SYN, Device, InputEvent, device
-from pyinotify import WatchManager, IN_CLOSE_WRITE, IN_IGNORED, IN_MOVED_TO
+from pyinotify import WatchManager, IN_CLOSE_WRITE, IN_DELETE, IN_IGNORED, IN_MOVED_TO
 # https://github.com/asus-linux-drivers/asus-dialpad-driver/issues/44
 try:
     from pyinotify import ThreadedNotifier as Notifier
@@ -41,6 +41,9 @@ import shutil
 import glob
 import socket
 import json
+
+import dialpad_shared
+
 SOCKET_PATH = "/tmp/dialpad.sock"
 sock = None
 
@@ -83,6 +86,13 @@ try:
     gi.require_version("Gio", "2.0")
     from gi.repository import Gio, GLib
     GIO_AVAILABLE = True
+except:
+    pass
+
+DBUS_AVAILABLE = False
+try:
+    import dbus
+    DBUS_AVAILABLE = True
 except:
     pass
 
@@ -132,6 +142,15 @@ multi_app_mode_icons = None
 app_specific_shortcuts = {}
 app_name = None
 coactivator_keys = None
+base_app_shortcuts = {}
+shortcuts_file_mtime = None
+first_config_load = True
+long_press_time = 3.0
+center_dwell_time = 0.20
+dialpad_touch_active = False
+settings_process = None
+touchpad_disabled_by_driver = False
+TOUCHPAD_DISABLE_MARKER = f"/tmp/.dialpad_touchpad_disabled_{os.getuid()}"
 
 if xdg_session_type == "x11":
 
@@ -176,7 +195,7 @@ model = None
 if len(sys.argv) > 1:
     model = sys.argv[1]
 # When is layout not given or is given empty -> detect it
-layouts_dir = "layouts"
+layouts_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "layouts")
 available_layouts = sorted(
     os.path.splitext(f)[0]
     for f in os.listdir(layouts_dir)
@@ -232,6 +251,17 @@ top_right_icon_height = getattr(model_layout, "top_right_icon_height", 0)
 
 # App-specific configuration (add more mappings as needed)
 app_shortcuts = getattr(model_layout, "app_shortcuts", {})
+base_app_shortcuts = app_shortcuts
+
+# Load graphical shortcut overrides before creating the virtual input device,
+# so all keys used by user shortcuts are enabled from the beginning.
+try:
+    _initial_shortcuts_model = dialpad_shared.load_shortcuts_model(config_file_dir)
+    if _initial_shortcuts_model is not None:
+        app_shortcuts = dialpad_shared.shortcuts_layout_from_model(_initial_shortcuts_model)
+        log.info("Loaded initial shortcut overrides from shortcuts.json")
+except Exception:
+    log.exception("Could not load initial shortcut overrides, using layout defaults")
 
 # Figure out devices from devices file
 touchpad: Optional[str] = None
@@ -375,18 +405,23 @@ CONFIG_SLICES_MINIMUM_COUNT = "slices_minimum_count"
 CONFIG_SLICES_MINIMUM_COUNT_DEFAULT = 4
 CONFIG_DEFAULT_TRESHOLD = "default_treshold"
 CONFIG_DEFAULT_TRESHOLD_DEFAULT = 90
+CONFIG_CENTER_DWELL_TIME = "center_dwell_time"
+CONFIG_CENTER_DWELL_TIME_DEFAULT = 0.20
 CONFIG_DISABLE_DUE_INACTIVITY_TIME = "disable_due_inactivity_time"
 CONFIG_DISABLE_DUE_INACTIVITY_TIME_DEFAULT = 120
 CONFIG_TOUCHPAD_DISABLES_DIALPAD = "touchpad_disables_dialpad"
 CONFIG_TOUCHPAD_DISABLES_DIALPAD_DEFAULT = True
 CONFIG_ACTIVATION_TIME = "activation_time"
-CONFIG_ACTIVATION_TIME_DEFAULT = True
+CONFIG_ACTIVATION_TIME_DEFAULT = 1.0
+CONFIG_LONG_PRESS_TIME = "settings_hold_time"
+CONFIG_LONG_PRESS_TIME_DEFAULT = 3.0
+CONFIG_LAYOUT = "layout"
 CONFIG_SUPPRESS_APP_SPECIFICS_SHORTCUTS = "config_supress_app_specifics_shortcuts"
 CONFIG_SUPPRESS_APP_SPECIFICS_SHORTCUTS_DEFAULT = False
 CONFIG_TOP_RIGHT_ICON_COACTIVATOR_KEY = "top_right_icon_coactivator_key"
 CONFIG_TOP_RIGHT_ICON_COACTIVATOR_KEY_DEFAULT = ""  # Empty means no co-activator required
 CONFIG_SOCKET_SEND_PROGRESS_ABOVE_TRESHOLD = "socket_send_progress_above_treshold"
-CONFIG_SOCKET_SEND_PROGRESS_ABOVE_TRESHOLD_DEFAULT = 120
+CONFIG_SOCKET_SEND_PROGRESS_ABOVE_TRESHOLD_DEFAULT = 0
 
 config_file_path = os.path.join(config_file_dir, CONFIG_FILE_NAME)
 config = configparser.ConfigParser()
@@ -501,6 +536,8 @@ def is_multifunction(app_config):
     for key, value in app_config.items():
         if key in standard_keys:
             continue
+        if isinstance(value, dict) and value.get("enabled") is False:
+            continue
 
         non_standard_keys.append(key)
 
@@ -543,6 +580,8 @@ def load_all_config_values():
     global disable_due_inactivity_time
     global touchpad_disables_dialpad
     global activation_time
+    global long_press_time
+    global center_dwell_time
     global config_lock
     global slices_minimum_count
     global default_treshold
@@ -552,6 +591,10 @@ def load_all_config_values():
     global multi_app_mode_titles
     global multi_app_mode_icons
     global socket_send_progress_above_treshold
+    global base_app_shortcuts
+    global app_shortcuts
+    global shortcuts_file_mtime
+    global first_config_load
 
     #log.debug("load_all_config_values: config_lock.acquire will be called")
     config_lock.acquire()
@@ -561,7 +604,15 @@ def load_all_config_values():
 
     disable_due_inactivity_time = float(config_get(CONFIG_DISABLE_DUE_INACTIVITY_TIME, CONFIG_DISABLE_DUE_INACTIVITY_TIME_DEFAULT))
     touchpad_disables_dialpad = config_get(CONFIG_TOUCHPAD_DISABLES_DIALPAD, CONFIG_TOUCHPAD_DISABLES_DIALPAD_DEFAULT)
-    activation_time = float(config_get(CONFIG_ACTIVATION_TIME, CONFIG_ACTIVATION_TIME_DEFAULT))
+    activation_time = max(0.2, float(config_get(CONFIG_ACTIVATION_TIME, CONFIG_ACTIVATION_TIME_DEFAULT)))
+    long_press_time = max(
+        activation_time + 0.5,
+        float(config_get(CONFIG_LONG_PRESS_TIME, CONFIG_LONG_PRESS_TIME_DEFAULT)),
+    )
+    center_dwell_time = max(
+        0.0,
+        float(config_get(CONFIG_CENTER_DWELL_TIME, CONFIG_CENTER_DWELL_TIME_DEFAULT)),
+    )
     enabled = config_get(CONFIG_ENABLED, CONFIG_ENABLED_DEFAULT)
     slices_minimum_count = int(config_get(CONFIG_SLICES_MINIMUM_COUNT, CONFIG_SLICES_MINIMUM_COUNT_DEFAULT))
     default_treshold = int(config_get(CONFIG_DEFAULT_TRESHOLD, CONFIG_DEFAULT_TRESHOLD_DEFAULT))
@@ -574,13 +625,75 @@ def load_all_config_values():
     socket_enabled = config_get(CONFIG_SOCKET_ENABLED, CONFIG_SOCKET_ENABLED_DEFAULT)
     socket_send_progress_above_treshold = int(config_get(CONFIG_SOCKET_SEND_PROGRESS_ABOVE_TRESHOLD, CONFIG_SOCKET_SEND_PROGRESS_ABOVE_TRESHOLD_DEFAULT))
 
-    multi_app_mode_titles = pad_to_minimum(multi_app_mode_titles, slices_minimum_count)
-    multi_app_mode_icons = pad_to_minimum(multi_app_mode_icons, slices_minimum_count)
+    # Persist the layout so the settings application can find it even when it
+    # is started from the application menu.
+    if model and config.get(CONFIG_SECTION, CONFIG_LAYOUT, fallback="") != model:
+        config.set(CONFIG_SECTION, CONFIG_LAYOUT, model)
+
+    # Load graphical shortcut overrides.  A missing shortcuts.json means
+    # "use the Python layout as-is"; deleting the file restores the layout.
+    shortcuts_path = os.path.join(os.path.abspath(config_file_dir), dialpad_shared.SHORTCUTS_FILE_NAME)
+    try:
+        shortcuts_mtime = os.path.getmtime(shortcuts_path)
+    except OSError:
+        shortcuts_mtime = None
+
+    shortcuts_changed = False
+    if shortcuts_mtime != shortcuts_file_mtime:
+        shortcuts_changed = True
+        shortcuts_file_mtime = shortcuts_mtime
+        if shortcuts_mtime is None:
+            app_shortcuts = base_app_shortcuts
+            log.info("Using shortcuts from layout %s", model)
+        else:
+            try:
+                shortcuts_model = dialpad_shared.load_shortcuts_model(config_file_dir)
+                app_shortcuts = dialpad_shared.shortcuts_layout_from_model(shortcuts_model)
+                log.info("Loaded shortcuts overrides from %s", shortcuts_path)
+            except Exception:
+                app_shortcuts = base_app_shortcuts
+                log.exception("Could not load shortcuts overrides, using layout defaults")
 
     config_lock.release()
 
-    if enabled is not dialpad:
+    if socket_enabled:
+        # Ring colours / position may have been edited directly in ring.json.
+        send_to_socket({"settings_changed": True})
+
+    if shortcuts_changed and udev is not None:
+        try:
+            enable_shortcut_keys(app_shortcuts, reset_udev=True)
+        except Exception:
+            log.exception("Could not enable keys for updated shortcuts")
+
+    if first_config_load:
+        # A previous crash may have left the physical touchpad disabled or in
+        # vendor DialPad mode.  Restore both the HID mode and libinput state
+        # before doing anything else so normal touchpad gestures work again.
+        reset_touchpad_hardware_mode()
+        try:
+            restore_touchpad_after_dialpad()
+        except Exception:
+            log.exception("Could not restore touchpad at startup")
+
+        # The ring must never appear by itself after login.  The enabled state
+        # is an internal state and is intentionally not persisted across
+        # service restarts.
+        first_config_load = False
+        if config_get(CONFIG_ENABLED, CONFIG_ENABLED_DEFAULT):
+            config_set(CONFIG_ENABLED, False)
+        if socket_enabled:
+            send_to_socket({"enabled": False, "touch": False})
+    elif enabled is not dialpad:
+        # Keep support for manual edits of the config file.
         toggle_top_right_icon(dialpad)
+
+    # Apply newly loaded shortcuts to the current window immediately.
+    if window_binary is not None:
+        try:
+            window_was_changed(window_binary)
+        except Exception:
+            log.exception("Could not refresh shortcuts for the active window")
 
 def send_value_to_touchpad_via_hidraw(value):
     global hidraw_path
@@ -668,6 +781,48 @@ def send_value_to_touchpad_via_i2c(value):
 
     return False
 
+def process_shortcut_config(config, reset_udev=False):
+    if not isinstance(config, dict):
+        return
+
+    field = config.get("key")
+    if field is not None:
+        # single key
+        if isEvent(field):
+            enable_key(field, reset_udev=reset_udev)
+        # list of keys (EV_KEY or EV_REL)
+        elif isEventList(field):
+            for key in field:
+                enable_key(key, reset_udev=reset_udev)
+        # otherwise treat as character
+        else:
+            set_evdev_key_for_char(field, '')
+
+    # add modifier if present
+    mod = config.get("modifier")
+    if mod is not None:
+        modifiers.add(mod)
+
+def enable_shortcut_keys(shortcuts_to_enable, reset_udev=False):
+    if not isinstance(shortcuts_to_enable, dict):
+        return
+
+    for shortcuts in shortcuts_to_enable.values():
+        if not isinstance(shortcuts, dict):
+            continue
+        for action, configs in shortcuts.items():
+            if isinstance(configs, dict):
+                for sublist in configs.values():
+                    if not isinstance(sublist, list):
+                        sublist = [sublist]
+                    for config in sublist:
+                        process_shortcut_config(config, reset_udev=reset_udev)
+            else:
+                if not isinstance(configs, list):
+                    configs = [configs]
+                for config in configs:
+                    process_shortcut_config(config, reset_udev=reset_udev)
+
 def initialize_virtual_device():
     global udev, dev, modifiers
 
@@ -676,11 +831,7 @@ def initialize_virtual_device():
         dev = Device()
         dev.name = touchpad_name.split(" ")[0] + " " + touchpad_name.split(" ")[1] + " DialPad"
 
-        # aggregate all shortcuts to enable
-        shortcuts_to_enable = {}
-
-        shortcuts_to_enable = app_shortcuts
-
+        # enable all keys from the aggregated configuration
         def process_config(config):
             if not isinstance(config, dict):
                 return
@@ -694,8 +845,8 @@ def initialize_virtual_device():
                 enable_key(field)
             # list of keys (EV_KEY or EV_REL)
             elif isEventList(field):
-                for k in field:
-                    enable_key(k)
+                for key in field:
+                    enable_key(key)
             # otherwise treat as character
             else:
                 set_evdev_key_for_char(field, '')
@@ -705,8 +856,7 @@ def initialize_virtual_device():
             if mod is not None:
                 modifiers.add(mod)
 
-        # enable all keys from the aggregated configuration
-        for shortcuts in shortcuts_to_enable.values():
+        for shortcuts in app_shortcuts.values():
             for action, configs in shortcuts.items():
                 if isinstance(configs, dict):
                     for sublist in configs.values():
@@ -738,7 +888,7 @@ def initialize_virtual_device():
 def get_active_window_gnome_wayland_title():
     global gnome_failure_count, gnome_max_failure_count
 
-    if gnome_failure_count >= gnome_max_failure_count:
+    if gnome_failure_count >= gnome_max_failure_count or not DBUS_AVAILABLE:
         return None
 
     try:
@@ -1186,7 +1336,7 @@ def get_appropriate_app_name_and_shortcuts(window_binary, window_title):
     if not app_name:
         app_name = "none"
 
-    shortcuts = app_shortcuts.get(app_name, app_shortcuts["none"])
+    shortcuts = app_shortcuts.get(app_name, app_shortcuts.get("none", {}))
 
     return app_name, shortcuts
 
@@ -1219,12 +1369,25 @@ def emulate_shortcuts(app_shortcuts, touch_input, event_code, active_modifiers, 
         modifier = shortcut.get("modifier")
         required_duration = shortcut.get("duration", 0)  # Default to 0 (immediate)
 
+        is_rotation = touch_input in ("clockwise", "counterclockwise")
+
         # Ensure correct modifiers
         if (modifier and modifier in active_modifiers) or (not modifier and not active_modifiers):
             if duration_held is None or duration_held >= required_duration:
-                if (trigger_mode == "immediate" and event_code) or\
-                    (trigger_mode == "release" and not event_code) or\
-                    (touch_input == "center"):
+                # Rotation actions are driven by the angle accumulator, not by
+                # a key press/release event.  The triggering event may be a
+                # SYN_REPORT with value 0, so do not gate them on event_code.
+                if is_rotation:
+                    should_execute = trigger_mode == "immediate"
+                elif touch_input == "center":
+                    should_execute = True
+                else:
+                    should_execute = (
+                        (trigger_mode == "immediate" and bool(event_code))
+                        or (trigger_mode == "release" and not event_code)
+                    )
+
+                if should_execute:
 
                     if key_code:
                         send_key_event(key_code, key_value)
@@ -1285,8 +1448,28 @@ def send_key_event(key_code, key_value):
     except Exception as e:
         log.error(f"Error sending key event: {e}")
 
+def reset_touchpad_hardware_mode():
+    """Put the touchpad back into its normal HID mode.
+
+    A service restart or crash while the DialPad was active can leave the
+    embedded controller in the vendor DialPad mode.  In that mode normal
+    two-finger scrolling may stop working even though the driver process is
+    already gone, so always send the lock/deactivate sequence explicitly.
+    """
+
+    global dialpad
+
+    try:
+        send_value_to_touchpad("0x61")
+        send_value_to_touchpad("0x00")
+        dialpad = False
+        log.info("Touchpad hardware mode reset to normal")
+    except Exception:
+        log.exception("Could not reset touchpad hardware mode")
+
+
 def activate_dialpad():
-    global dialpad, multi_app_mode_titles, multi_app_mode_icons
+    global dialpad, multi_app_mode_titles, multi_app_mode_icons, dialpad_touch_active
 
     # unlock
     send_value_to_touchpad("0x60")
@@ -1298,15 +1481,26 @@ def activate_dialpad():
     #set_touchpad_prop_tap_to_click(false)
 
     dialpad = True
+    dialpad_touch_active = False
 
     if socket_enabled:
-        send_to_socket({CONFIG_ENABLED: dialpad})
-
-        if multi_app_mode:
-            send_to_socket({"titles": multi_app_mode_titles, "icons": multi_app_mode_icons, "title": None})
+        send_to_socket({
+            CONFIG_ENABLED: dialpad,
+            "mode": "selector" if multi_app_mode else "single",
+            "titles": multi_app_mode_titles,
+            "icons": multi_app_mode_icons,
+            "slice_count": len(multi_app_mode_titles),
+            "title": None,
+            "finger_angle": None,
+            "progress_angle": 0,
+            "value": None,
+            "unit": None,
+            "value_show_only_progress": True,
+            "touch": False,
+        })
 
 def deactivate_dialpad():
-    global dialpad
+    global dialpad, dialpad_touch_active
 
     # lock
     send_value_to_touchpad("0x61")
@@ -1316,9 +1510,11 @@ def deactivate_dialpad():
     config_set(CONFIG_ENABLED, False)
 
     dialpad = False
+    dialpad_touch_active = False
+    restore_touchpad_after_dialpad()
 
     if socket_enabled:
-        send_to_socket({CONFIG_ENABLED: dialpad})
+        send_to_socket({CONFIG_ENABLED: dialpad, "touch": False})
 
 # Function to enable/disable the DialPad
 def toggle_top_right_icon(current_state_is_enabled):
@@ -1329,6 +1525,62 @@ def toggle_top_right_icon(current_state_is_enabled):
         activate_dialpad()
 
     log.info(f"Toggling top-right icon: {'Disabling' if current_state_is_enabled else 'Enabling'}")
+
+def set_dialpad_touch_state(active: bool):
+    global dialpad_touch_active
+
+    if active == dialpad_touch_active:
+        return
+
+    dialpad_touch_active = active
+    if socket_enabled:
+        send_to_socket({"touch": active})
+
+def open_settings_ui():
+    """Open the graphical settings window.
+
+    The settings process is a separate desktop application so it is not tied
+    to the lifetime of the driver service and can also be launched from the
+    application menu.
+    """
+
+    global settings_process
+
+    try:
+        if settings_process is not None and settings_process.poll() is None:
+            dialpad_shared.notify_settings_ui({"show": True})
+            return
+
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dialpad_settings.py")
+        if not os.path.isfile(script_path):
+            log.error("Settings application is missing: %s", script_path)
+            return
+
+        env = os.environ.copy()
+        if env.get("DISPLAY"):
+            # The ring UI already uses xcb on Wayland/XWayland.  Keeping both
+            # windows on the same platform makes screen coordinates match.
+            env.setdefault("QT_QPA_PLATFORM", "xcb")
+
+        command = [
+            sys.executable,
+            script_path,
+            "--config-dir",
+            os.path.abspath(config_file_dir),
+            "--layout",
+            model,
+        ]
+        log.info("Opening settings UI: %s", " ".join(command))
+        settings_process = subprocess.Popen(
+            command,
+            cwd=os.path.dirname(script_path),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        log.exception("Could not open settings UI")
 
 def handle_rotation(direction):
     """
@@ -1472,6 +1724,42 @@ def set_touchpad_prop_send_events(value):
         synclient_status_failure_count+=1
 
 
+def disable_touchpad_for_dialpad():
+    global touchpad_disabled_by_driver
+
+    if touchpad_disabled_by_driver:
+        return
+    touchpad_disabled_by_driver = True
+    try:
+        with open(TOUCHPAD_DISABLE_MARKER, "w") as marker:
+            marker.write("1")
+    except OSError:
+        pass
+    set_touchpad_prop_send_events(0)
+
+
+def restore_touchpad_after_dialpad():
+    global touchpad_disabled_by_driver
+
+    if not touchpad_disabled_by_driver:
+        # Even if this process did not disable it, remove a stale marker left
+        # by a previous run.
+        try:
+            if os.path.exists(TOUCHPAD_DISABLE_MARKER):
+                os.unlink(TOUCHPAD_DISABLE_MARKER)
+                set_touchpad_prop_send_events(1)
+        except OSError:
+            pass
+        return
+    touchpad_disabled_by_driver = False
+    set_touchpad_prop_send_events(1)
+    try:
+        if os.path.exists(TOUCHPAD_DISABLE_MARKER):
+            os.unlink(TOUCHPAD_DISABLE_MARKER)
+    except OSError:
+        pass
+
+
 def are_modifier_keys_pressed(modifier_names):
 
     global display, keyboard, keyboard_state, xkb_conn, active_modifiers
@@ -1575,13 +1863,53 @@ def iter_input_events(input_device):
 
 
 def listen_touchpad_events():
-    global slices_minimum_count, activation_time, last_event_time, dialpad, active_modifiers, coactivator_keys, title, treshold, multi_app_mode_titles, app_specific_shortcuts, window_binary
+    global slices_minimum_count, activation_time, long_press_time, center_dwell_time, last_event_time, dialpad, active_modifiers, coactivator_keys, title, treshold, multi_app_mode_titles, app_specific_shortcuts, window_binary
+
+    _g = globals()
+
+    def _set_dial_touch_state(active):
+        fn = _g.get("set_dialpad_touch_state")
+        if callable(fn):
+            fn(active)
+
+    def _disable_touchpad():
+        fn = _g.get("disable_touchpad_for_dialpad")
+        if callable(fn):
+            fn()
+        else:
+            set_touchpad_prop_send_events(0)
+
+    def _restore_touchpad():
+        fn = _g.get("restore_touchpad_after_dialpad")
+        if callable(fn):
+            fn()
+        else:
+            set_touchpad_prop_send_events(1)
+
+    def _dvalue(code):
+        try:
+            return d_t.value[code]
+        except Exception:
+            return 0
+
+    _get_value = _g.get("get_current_value", lambda entry: None)
+    _get_unit = _g.get(
+        "get_current_value_unit",
+        lambda entry: entry.get("unit") if isinstance(entry, dict) else None,
+    )
 
     try:
 
             # Define circle and slices
             circle_radius = circle_diameter / 2
             center_button_radius = center_button_diameter / 2
+
+            # Radial hysteresis prevents false centre/edge detections when the
+            # finger moves along the inner or outer border of the ring.
+            center_enter_radius = center_button_radius * 0.75
+            center_exit_radius = center_button_radius * 1.20
+            ring_enter_radius = circle_radius * 1.05
+            ring_exit_radius = circle_radius * 1.25
 
             # Define the bounds for the top-right icon
             top_right_icon_bounds = {
@@ -1593,11 +1921,26 @@ def listen_touchpad_events():
 
             log.info("Listening to touchpad events...")
 
+            multi_touch_keys = {
+                EV_KEY.BTN_TOOL_DOUBLETAP,
+                EV_KEY.BTN_TOOL_TRIPLETAP,
+                EV_KEY.BTN_TOOL_QUADTAP,
+                EV_KEY.BTN_TOOL_QUINTTAP,
+            }
+            multi_touch_guard = False
+            current_mt_slot = 0
+            active_mt_slots: set[int] = set()
+            dial_slot: int | None = None
+
             touch_x, touch_y = None, None
             finger_detected = False  # Track finger presence
             touch_start_time = None  # Track the time when the touch started
+            icon_touch_start_time = None  # Time when the finger entered the activation icon
             within_top_right_icon = False  # Track if the touch is within the top-right icon bounds
             icon_activated = False  # Track if the icon has already been activated during this touch
+            icon_activated_by_touch = False  # The current touch changed the DialPad state
+            settings_triggered = False  # Long hold opened the settings menu
+            dialpad_before_icon_touch = False  # State before the activation icon was pressed
             last_slice = None  # Track the last active slice in the circle
             center_button_triggered = False
             tap_disabled = False  # Track tap-to-click status
@@ -1606,25 +1949,42 @@ def listen_touchpad_events():
             title = None
             center_activated = False
             treshold = None
+            center_zone = False
+            center_zone_since = 0.0
+            ring_zone = False
             first_touch_outside = None
             angle_accumulator = 0.0
             last_trigger_angle = None
             last_angle = None
+            last_sent_finger_angle = None
+            last_sent_progress_angle = None
 
             resync_wait_for_release = False
             for event in iter_input_events(d_t):
                 if event.matches(EV_SYN.SYN_DROPPED):
                     if tap_disabled:
-                        set_touchpad_prop_send_events(1)
+                        _restore_touchpad()
                     touch_x, touch_y = None, None
                     finger_detected = False
                     touch_start_time = None
-                    within_top_right_icon = icon_activated = False
+                    icon_touch_start_time = None
+                    within_top_right_icon = icon_activated = icon_activated_by_touch = settings_triggered = False
+                    _set_dial_touch_state(False)
                     center_button_triggered = center_activated = False
+                    center_zone = ring_zone = False
+                    center_zone_since = 0.0
                     coactivator_blocked = tap_disabled = False
                     last_slice = angle_start = last_angle = last_trigger_angle = None
+                    last_sent_finger_angle = None
+                    last_sent_progress_angle = None
                     first_touch_outside = title = treshold = None
                     angle_accumulator = center_enter_time = 0
+                    multi_touch_guard = any(
+                        (_dvalue(code) or 0) > 0 for code in multi_touch_keys
+                    )
+                    active_mt_slots.clear()
+                    current_mt_slot = 0
+                    dial_slot = None
                     resync_wait_for_release = bool(d_t.value[EV_KEY.BTN_TOUCH] or d_t.value[EV_KEY.BTN_TOOL_FINGER])
                     continue
                 if resync_wait_for_release:
@@ -1635,6 +1995,47 @@ def listen_touchpad_events():
 
                 last_event_time = time()
 
+                if event.matches(EV_ABS.ABS_MT_SLOT):
+                    current_mt_slot = event.value
+                elif event.matches(EV_ABS.ABS_MT_TRACKING_ID):
+                    if event.value == -1:
+                        active_mt_slots.discard(current_mt_slot)
+                        if dial_slot == current_mt_slot:
+                            dial_slot = None
+                            touch_x, touch_y = None, None
+                            _set_dial_touch_state(False)
+                            if tap_disabled:
+                                _restore_touchpad()
+                                tap_disabled = False
+                    else:
+                        active_mt_slots.add(current_mt_slot)
+
+                if (event.type == EV_KEY and event.code in multi_touch_keys) or event.matches(
+                    EV_ABS.ABS_MT_SLOT
+                ) or event.matches(EV_ABS.ABS_MT_TRACKING_ID):
+                    button_multi = any(
+                        (_dvalue(code) or 0) > 0 for code in multi_touch_keys
+                    )
+                    was_multi = multi_touch_guard
+                    multi_touch_guard = button_multi or len(active_mt_slots) > 1
+                    if multi_touch_guard and not was_multi and dial_slot is None:
+                        # No finger is currently controlling the dial, so a
+                        # normal two/three-finger gesture can use the touchpad.
+                        within_top_right_icon = False
+                        icon_touch_start_time = None
+                        icon_activated = False
+                        settings_triggered = False
+                        icon_activated_by_touch = False
+                        center_button_triggered = False
+                        center_enter_time = 0
+                        touch_x, touch_y = None, None
+                        if socket_enabled:
+                            send_to_socket({"input": "center", "value": 0})
+                        _set_dial_touch_state(False)
+                        if tap_disabled:
+                            _restore_touchpad()
+                            tap_disabled = False
+
                 # Handle finger detection
                 if event.matches(EV_KEY.BTN_TOOL_FINGER):
                     if event.value == 1:  # Finger down
@@ -1642,104 +2043,134 @@ def listen_touchpad_events():
                         finger_detected = True
                         coactivator_blocked = False
                         touch_start_time = time()  # Record the touch start time
+                        icon_touch_start_time = None
                         within_top_right_icon = False  # Reset the flag
                         icon_activated = False  # Reset activation status
+                        icon_activated_by_touch = False
+                        settings_triggered = False
+                        dialpad_before_icon_touch = dialpad
                         last_slice = None  # Reset the last slice
                         angle_start = None
                         angle_accumulator = 0.0
+                        last_sent_finger_angle = None
+                        last_sent_progress_angle = None
+                        center_button_triggered = False
+                        center_activated = False
+                        center_zone = False
+                        center_zone_since = 0.0
+                        ring_zone = False
+                        touch_x, touch_y = None, None
+                        title = None
+                        treshold = None
+                        if dialpad:
+                            # Keep the overlay visible for the whole touch,
+                            # even when the finger reaches the edge of the
+                            # circle or the top-left corner of the ring.
+                            _set_dial_touch_state(True)
+                        if multi_app_mode and socket_enabled:
+                            send_to_socket({
+                                "mode": "selector",
+                                "titles": multi_app_mode_titles,
+                                "icons": multi_app_mode_icons,
+                                "slice_count": len(multi_app_mode_titles),
+                                "title": None,
+                                "finger_angle": None,
+                                "progress_angle": 0,
+                                "value": None,
+                                "unit": None,
+                                "value_show_only_progress": True,
+                            })
                         log.debug("Finger detected.")
 
                     elif event.value == 0:  # Finger up
+                        if dial_slot is not None and len(active_mt_slots) > 1:
+                            # The dial finger is still down; this is only a
+                            # tool transition caused by a second contact.
+                            continue
                         finger_detected = False
                         touch_start_time = None  # Reset the touch start time
+                        icon_touch_start_time = None
                         within_top_right_icon = False  # Reset the flag
                         icon_activated = False  # Reset activation status
+                        icon_activated_by_touch = False
+                        settings_triggered = False
+                        _set_dial_touch_state(False)
+                        center_zone = ring_zone = False
+                        dial_slot = None
                         last_slice = None  # Reset the last slice
                         angle_start = None
                         angle_accumulator = 0.0
+                        last_sent_finger_angle = None
+                        last_sent_progress_angle = None
                         touch_x, touch_y = None, None
                         log.debug("Finger lifted.")
 
                         duration_held = time() - center_enter_time
                         if center_button_triggered:
+                            center_button_triggered = False
+                            if not multi_app_mode:
+                                # Single-function mode: the centre button is a
+                                # regular shortcut.  emulating it also executes a
+                                # configured command, so do not look the action
+                                # up by title here (that was the old crash).
+                                emulate_shortcuts(
+                                    app_specific_shortcuts,
+                                    "center",
+                                    event.value,
+                                    active_modifiers,
+                                    duration_held,
+                                )
+                                if socket_enabled:
+                                    send_to_socket({"input": "center", "value": 0})
 
-                            if socket_enabled:
-                                if not multi_app_mode:
-                                    shortcut = emulate_shortcuts(app_specific_shortcuts, "center", event.value, active_modifiers, duration_held)
-                                    if shortcut:
-                                        center_button_triggered = False
- 
-                                        command = app_specific_shortcuts[title].get("command")
-                                        if command:
-                                            execute_command(command)
-                                elif title:
-                                    if app_specific_shortcuts['center']:
-                                        center_shortcut = emulate_shortcuts(app_specific_shortcuts, 'center', event.value, active_modifiers, duration_held)
-                                        if center_shortcut:
-                                            center_button_triggered = False
-
-                                            command = app_specific_shortcuts[title].get("command")
-                                            if command:
-                                                execute_command(command)
-                                            elif not center_activated:
-                                                center_activated = True
-                                                value = get_current_value(app_specific_shortcuts[title])
-                                                value_unit = get_current_value_unit(app_specific_shortcuts[title])
-                                                send_to_socket({"value": value, "unit": value_unit, "title": title})
-                                            else:
-                                                center_activated = False
-                                                send_to_socket({"input": "center", "value": 0, "title": title})
-                                                log.debug("Touch ended in center button area.")
-                                    else:
-                                        value = get_current_value(shortcut)
-                                        value_unit = get_current_value_unit(shortcut)
-                                        send_to_socket({"value": value, "unit": value_unit, "title": title})
-                                        center_button_triggered = False
-
-                                        if not center_activated:
-                                            center_activated = True
-                                        else:
-                                            reset_center()
-
-                        if multi_app_mode and not center_activated:
-                            if socket_enabled:
-                                send_to_socket({"titles": multi_app_mode_titles, "icons": multi_app_mode_icons, "title": None})
+                        if multi_app_mode:
+                            # A new touch always starts at the function wheel;
+                            # the current value stays visible during the short
+                            # fade-out after release.
+                            center_activated = False
+                            title = None
+                            treshold = None
 
                         # Re-enable tap-to-click
                         if tap_disabled:
-                            set_touchpad_prop_send_events(1)
+                            _restore_touchpad()
                             tap_disabled = False
 
-                # Detect touch positions
-                if event.matches(EV_ABS.ABS_MT_POSITION_X):
-                    touch_x = event.value
-                elif event.matches(EV_ABS.ABS_MT_POSITION_Y):
-                    touch_y = event.value
+                # Detect touch positions.  Follow only one MT slot: otherwise
+                # positions from a second contact (palm/thumb) make the dial
+                # jump to a completely different place and appear to freeze.
+                if event.matches(EV_ABS.ABS_MT_POSITION_X) or event.matches(
+                    EV_ABS.ABS_MT_POSITION_Y
+                ):
+                    if dial_slot is None:
+                        dial_slot = current_mt_slot
+                        log.debug("Selected MT slot %s for dial", dial_slot)
+                    if current_mt_slot == dial_slot:
+                        if event.matches(EV_ABS.ABS_MT_POSITION_X):
+                            touch_x = event.value
+                        else:
+                            touch_y = event.value
 
-                # Check if the touch is in the top-right icon bounds
+                # Check if the touch is in the top-right icon bounds.  The
+                # actual hold evaluation is done after every input event so a
+                # stationary finger still triggers activation and the long
+                # press menu.
                 if touch_x is not None and touch_y is not None and finger_detected:
                     if (top_right_icon_bounds["x_min"] <= touch_x <= top_right_icon_bounds["x_max"] and
                             top_right_icon_bounds["y_min"] <= touch_y <= top_right_icon_bounds["y_max"]):
                         if not within_top_right_icon:
                             log.debug("Touch entered top-right icon bounds.")
+                            icon_touch_start_time = time()
+                            dialpad_before_icon_touch = dialpad
                         within_top_right_icon = True  # Mark that the touch is inside the bounds
-
-                        # Check if the touch duration exceeds the threshold and hasn't been activated yet
-                        if touch_start_time and not icon_activated and not coactivator_blocked:
-                            if (time() - touch_start_time) >= activation_time:
-
-                                if dialpad or (not dialpad and are_modifier_keys_pressed(coactivator_keys)):
-                                    toggle_top_right_icon(dialpad)
-                                    icon_activated = True
-                                else:
-                                    log.debug("DialPad activation blocked: co-activator key(s) not pressed: %s", " ".join(coactivator_keys))
-                                    coactivator_blocked = True
                     else:
                         if within_top_right_icon:
                             log.debug("Touch left top-right icon bounds. Canceling the action.")
                         within_top_right_icon = False  # Mark that the touch has left the bounds
-                        touch_start_time = None  # Cancel the action by resetting the start time
+                        icon_touch_start_time = None
                         icon_activated = False  # Reset the activation status to allow future activation
+                        settings_triggered = False
+                        icon_activated_by_touch = False
 
                 # Calculate distance and angle for circle-based detection
                 if touch_x is not None and touch_y is not None and finger_detected:
@@ -1751,28 +2182,116 @@ def listen_touchpad_events():
                     if angle_start is None:
                         angle_start = angle
 
-                    if distance <= circle_radius and dialpad:
+                    if center_zone:
+                        if distance > center_exit_radius:
+                            center_zone = False
+                            center_zone_since = 0.0
+                    elif distance < center_enter_radius:
+                        center_zone = True
+                        center_zone_since = time()
+
+                    if ring_zone:
+                        if distance > ring_exit_radius:
+                            ring_zone = False
+                    elif distance < ring_enter_radius:
+                        ring_zone = True
+
+                    log.debug(
+                        "GEOM x=%s y=%s dist=%.1f angle=%.1f ring=%s center=%s "
+                        "active=%s title=%s last_angle=%s acc=%.1f multi=%s",
+                        touch_x,
+                        touch_y,
+                        distance,
+                        angle,
+                        ring_zone,
+                        center_zone,
+                        center_activated,
+                        title,
+                        f"{last_angle:.1f}" if last_angle is not None else "None",
+                        angle_accumulator,
+                        multi_touch_guard,
+                    )
+
+                    if ring_zone and dialpad:
 
                         first_touch_outside = True
+                        _set_dial_touch_state(True)
+
+                        # Send the absolute finger angle so the overlay marker
+                        # follows the physical dial, not a percentage of the
+                        # rotation threshold.
+                        if socket_enabled and not (
+                            multi_app_mode and center_zone
+                        ):
+                            angle_delta = 0.0
+                            if last_sent_finger_angle is not None:
+                                angle_delta = abs(
+                                    ((angle - last_sent_finger_angle + 180.0) % 360.0) - 180.0
+                                )
+                            if last_sent_finger_angle is None or angle_delta >= 1.0:
+                                send_to_socket({
+                                    "finger_angle": angle,
+                                    "slice_count": len(multi_app_mode_titles),
+                                })
+                                last_sent_finger_angle = angle
 
                         # Disable tap-to-click
                         if not tap_disabled:
-                            set_touchpad_prop_send_events(0)
+                            _disable_touchpad()
                             tap_disabled = True
 
-                        if distance < center_button_radius and dialpad:
-                            
-                            if not center_button_triggered:
+                        center_dwell_ready = bool(
+                            center_zone_since
+                            and (time() - center_zone_since) >= _g.get("center_dwell_time", 0.2)
+                        )
+                        if center_zone and dialpad:
+                            if multi_app_mode:
+                                # Moving the finger back into the centre
+                                # deselects the function and returns to the
+                                # wheel without lifting the finger.
+                                if center_activated and center_dwell_ready:
+                                    slice_config = app_specific_shortcuts.get(title) if title else None
+                                    if isinstance(slice_config, dict):
+                                        command = slice_config.get("command")
+                                        has_rotation_actions = bool(
+                                            slice_config.get("clockwise")
+                                            or slice_config.get("counterclockwise")
+                                        )
+                                        if command and not has_rotation_actions:
+                                            execute_command(command)
+                                    center_activated = False
+                                    title = None
+                                    treshold = None
+                                    angle_start = angle
+                                    angle_accumulator = 0.0
+                                    last_angle = None
+                                    last_trigger_angle = None
+                                    last_sent_progress_angle = None
+                                    last_slice = None
+                                    if socket_enabled:
+                                        send_to_socket({
+                                            "mode": "selector",
+                                            "titles": multi_app_mode_titles,
+                                            "icons": multi_app_mode_icons,
+                                            "slice_count": len(multi_app_mode_titles),
+                                            "title": None,
+                                            "finger_angle": None,
+                                            "progress_angle": 0,
+                                            "value": None,
+                                            "unit": None,
+                                            "value_show_only_progress": True,
+                                        })
+                            else:
+                                if not center_button_triggered and center_dwell_ready:
 
-                                log.debug("Touch detected in center button area. Title is: %s", title)
+                                    log.debug("Touch detected in center button area. Title is: %s", title)
 
-                                if title:
-                                    send_to_socket({"input": "center", "value": 1, "title": title})
-                                    center_enter_time = time()
-                                    duration_held = time() - center_enter_time
-
-                                    center_button_triggered = True
-                                    icon_activated = True
+                                    if title is not None or not multi_app_mode:
+                                        if socket_enabled:
+                                            send_to_socket({"input": "center", "value": 1, "title": title})
+                                        center_enter_time = time()
+                                        center_button_triggered = True
+                                        icon_activated = True
                         else:
 
                             # Reset the center button triggered flag if the finger leaves the circle (but not the button area)
@@ -1784,40 +2303,57 @@ def listen_touchpad_events():
                                 log.debug("Touch ended in center button area.")
 
                             if multi_app_mode and not center_activated:
-
-                                one_slice_angle = 360 / max(len(multi_app_mode_titles), slices_minimum_count)
+                                # Moving out of the centre into a sector
+                                # immediately selects that function.  The
+                                # finger can then rotate without lifting to
+                                # change its value.
+                                one_slice_angle = 360 / max(1, len(multi_app_mode_titles))
                                 current_slice = int(angle // (one_slice_angle))
+                                try:
+                                    selected_title = multi_app_mode_titles[current_slice]
+                                except Exception:
+                                    selected_title = None
 
-                                if current_slice != last_slice or center_button_triggered:
-
-                                    if last_slice is None:
-                                        log.debug("Setting up the last_slice for first time.")
-                                        last_slice = current_slice
+                                if selected_title:
+                                    center_activated = True
+                                    title = selected_title
+                                    last_slice = current_slice
+                                    angle_start = angle
+                                    angle_accumulator = 0.0
+                                    last_angle = None
+                                    last_trigger_angle = None
+                                    last_sent_progress_angle = None
+                                    slice_config = app_specific_shortcuts.get(title)
+                                    if isinstance(slice_config, dict):
+                                        treshold = slice_config.get("treshold", default_treshold)
+                                        value = _get_value(slice_config)
+                                        value_unit = _get_unit(slice_config)
                                     else:
-                                        pass
+                                        treshold = default_treshold
+                                        value = None
+                                        value_unit = None
 
                                     log.debug(
-                                        "TOUCH x=%d y=%d | center x=%d y=%d | dx=%d dy=%d | "
-                                        "angle=%.1f° | one slice angle=%.1f° | default_treshold=%.1f°",
-                                        touch_x, touch_y,
-                                        circle_center_x, circle_center_y,
-                                        touch_x - circle_center_x,
-                                        touch_y - circle_center_y,
+                                        "SELECT FUNCTION | angle=%.1f° | slice=%s | title=%s",
                                         angle,
-                                        one_slice_angle,
-                                        default_treshold
+                                        current_slice,
+                                        title,
                                     )
-
-                                    try:
-                                        title = multi_app_mode_titles[current_slice]
-                                    except:
-                                        title = None
-
                                     if socket_enabled:
-                                        send_to_socket({"titles": multi_app_mode_titles, "icons": multi_app_mode_icons, "title": title})
-                                            
-                                    last_slice = current_slice
-                            else:
+                                        send_to_socket({
+                                            "mode": "selector",
+                                            "titles": multi_app_mode_titles,
+                                            "icons": multi_app_mode_icons,
+                                            "title": title,
+                                            "finger_angle": angle,
+                                            "progress_angle": 0,
+                                            "value": value,
+                                            "unit": value_unit,
+                                            "value_show_only_progress": False,
+                                            "slice_count": len(multi_app_mode_titles),
+                                        })
+
+                            if (not multi_app_mode) or center_activated:
 
                                 try:
                                     treshold = app_specific_shortcuts[title]["treshold"]
@@ -1864,16 +2400,27 @@ def listen_touchpad_events():
                                     )
                                     last_logged_accumulator = angle_accumulator
 
-
-                                    if treshold >= socket_send_progress_above_treshold:
-                                        if socket_enabled:
-                                            progress_percent = max(min(angle_accumulator / treshold * 100, 100), -100)
-                                            send_to_socket({
-                                                "value_angle_start": angle_start,
-                                                "value": int(progress_percent),
-                                                "title": title,
-                                                "value_show_only_progress": True
-                                            })
+                                # Progress is sent on every ~1° so the arc
+                                # follows the finger smoothly instead of
+                                # jumping in 5° steps.
+                                if socket_enabled and treshold >= socket_send_progress_above_treshold:
+                                    progress_delta = (
+                                        abs(angle_accumulator - (last_sent_progress_angle or 0.0))
+                                        if last_sent_progress_angle is not None
+                                        else 999.0
+                                    )
+                                    if progress_delta >= 1.0:
+                                        # Do not replace the function value
+                                        # with a rotation percentage.  Only
+                                        # the arc/marker updates; the last
+                                        # real value stays in the centre.
+                                        send_to_socket({
+                                            "value_angle_start": angle_start,
+                                            "progress_angle": angle_accumulator,
+                                            "finger_angle": angle,
+                                            "title": title,
+                                        })
+                                        last_sent_progress_angle = angle_accumulator
 
                                 # Trigger threshold if accumulator exceeds it
                                 if abs(angle_accumulator) >= treshold:
@@ -1885,15 +2432,15 @@ def listen_touchpad_events():
 
                                     if center_activated and title in app_specific_shortcuts:
                                         sht = app_specific_shortcuts[title]
-                                        general_value = get_current_value(sht)
-                                        general_unit = get_current_value_unit(sht)
+                                        general_value = _get_value(sht)
+                                        general_unit = _get_unit(sht)
                                     else:
                                         sht = app_specific_shortcuts
 
                                     shortcut = emulate_shortcuts(sht, direction, event.value, active_modifiers)
                                     if shortcut and socket_enabled:
-                                        value = get_current_value(shortcut)
-                                        unit = get_current_value_unit(shortcut)
+                                        value = _get_value(shortcut)
+                                        unit = _get_unit(shortcut)
 
                                         if value is None:
                                             value = general_value
@@ -1905,26 +2452,71 @@ def listen_touchpad_events():
                                         except Exception:
                                             pass
 
-                                        if treshold >= socket_send_progress_above_treshold:
-                                            send_to_socket({
-                                                "value": 0,
-                                                "title": title,
-                                                "value_show_only_progress": True
-                                            })
-                                        else:
-                                            send_to_socket({
-                                                "input": direction,
-                                                "value": value,
-                                                "unit": unit,
-                                                "title": title
-                                            })
+                                        # Always send the new value to the ring.
+                                        # The progress arc is an additional
+                                        # visualization, not a replacement for
+                                        # the actual action result.
+                                        send_to_socket({
+                                            "input": direction,
+                                            "value": value,
+                                            "unit": unit,
+                                            "title": title,
+                                            "finger_angle": angle,
+                                            "progress_angle": 0,
+                                            # The next progress arc starts where this
+                                            # step ended, otherwise the arc would
+                                            # lag one threshold behind the finger.
+                                            "value_angle_start": angle,
+                                            "slice_count": len(multi_app_mode_titles),
+                                            "value_show_only_progress": False
+                                        })
 
-                                    # Reset accumulator after threshold, but do not move angle_start
+                                    # Reset accumulator and start the next
+                                    # progress step at the current finger angle.
                                     angle_accumulator = 0
+                                    angle_start = angle
+                                    last_sent_progress_angle = 0
                     else:
+                        # Keep the overlay visible while the finger is still
+                        # down; this prevents the ring from disappearing when
+                        # the finger reaches its top-left edge.
+                        if finger_detected and dialpad:
+                            # Do not accumulate a huge angle jump when the
+                            # finger leaves the circle and comes back.
+                            last_angle = None
+                            last_sent_progress_angle = None
+                            angle_start = angle
                         if first_touch_outside:
                             log.debug("Touch outside the circle for first time. Ignoring.")
                             first_touch_outside = None
+
+                # Evaluate the activation-icon hold on every event (including
+                # SYN_REPORT) so it works even when the finger is stationary.
+                if finger_detected and within_top_right_icon and icon_touch_start_time:
+                    elapsed_in_icon = time() - icon_touch_start_time
+
+                    # Very long hold: open the graphical settings window.  If
+                    # this same touch toggled the DialPad, restore the previous
+                    # state so a long hold means "settings", not "toggle and
+                    # settings".
+                    if elapsed_in_icon >= long_press_time and not settings_triggered:
+                        settings_triggered = True
+                        icon_activated = True
+                        if icon_activated_by_touch and dialpad != dialpad_before_icon_touch:
+                            toggle_top_right_icon(dialpad)
+                            icon_activated_by_touch = False
+                        log.info("Long hold on top-right icon: opening settings")
+                        open_settings_ui()
+
+                    # Normal hold: toggle the DialPad exactly as before.
+                    elif elapsed_in_icon >= activation_time and not icon_activated and not settings_triggered:
+                        if dialpad or are_modifier_keys_pressed(coactivator_keys):
+                            toggle_top_right_icon(dialpad)
+                            icon_activated = True
+                            icon_activated_by_touch = True
+                        else:
+                            log.debug("DialPad activation blocked: co-activator key(s) not pressed: %s", " ".join(coactivator_keys))
+                            coactivator_blocked = True
 
     except Exception:
         log.exception("Error in listen_touchpad_events")
@@ -2320,17 +2912,28 @@ def window_was_changed(window_binary_local):
         multi_app_mode = multi_app_mode_local
         update = True
 
-    if multi_app_mode_titles_local != pad_to_minimum(multi_app_mode_titles, slices_minimum_count):
-        multi_app_mode_titles = pad_to_minimum(multi_app_mode_titles_local, slices_minimum_count)
+    if multi_app_mode_titles_local != multi_app_mode_titles:
+        multi_app_mode_titles = multi_app_mode_titles_local
         update = True
 
-    if multi_app_mode_icons_local != pad_to_minimum(multi_app_mode_icons, slices_minimum_count):
-        multi_app_mode_icons = pad_to_minimum(multi_app_mode_icons_local, slices_minimum_count)
+    if multi_app_mode_icons_local != multi_app_mode_icons:
+        multi_app_mode_icons = multi_app_mode_icons_local
         update = True
 
     if update:
-        log.debug({"titles": multi_app_mode_titles, "icons": multi_app_mode_icons, "title": None})
-        send_to_socket({"titles": multi_app_mode_titles, "icons": multi_app_mode_icons, "title": None})
+        log.debug({"mode": "selector" if multi_app_mode else "single", "titles": multi_app_mode_titles, "icons": multi_app_mode_icons, "title": None})
+        send_to_socket({
+            "mode": "selector" if multi_app_mode else "single",
+            "titles": multi_app_mode_titles,
+            "icons": multi_app_mode_icons,
+            "slice_count": len(multi_app_mode_titles),
+            "title": None,
+            "finger_angle": None,
+            "progress_angle": 0,
+            "value": None,
+            "unit": None,
+            "value_show_only_progress": True,
+        })
         center_activated = False
         title = None
 
@@ -2434,13 +3037,22 @@ def cleanup():
         except Exception as e:
             log.debug("Stopping of KWin active window tracker failed: %s", e)
 
+    # Never leave the physical touchpad disabled after a crash or restart.
+    try:
+        restore_touchpad_after_dialpad()
+    except Exception:
+        log.exception("Could not restore touchpad during cleanup")
+
     # try deactivate first
     try:
         if dialpad:
-
             dialpad = False
             deactivate_dialpad()
             log.info("DialPad deactivated")
+        else:
+            # Make sure the embedded controller is not left in vendor
+            # DialPad mode after a crash or a manual service stop.
+            reset_touchpad_hardware_mode()
 
         # then clean up
         stop_threads=True
@@ -2733,7 +3345,7 @@ try:
     watch_manager = WatchManager()
 
     path = os.path.abspath(config_file_dir)
-    mask = IN_CLOSE_WRITE | IN_IGNORED | IN_MOVED_TO
+    mask = IN_CLOSE_WRITE | IN_DELETE | IN_IGNORED | IN_MOVED_TO
     watch_manager.add_watch(path, mask)
 
     event_notifier = Notifier(watch_manager)

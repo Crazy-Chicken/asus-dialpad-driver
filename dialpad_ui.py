@@ -1,471 +1,522 @@
+#!/usr/bin/env python3
+"""Elegant always-on-top ring overlay for the ASUS DialPad driver."""
 
-import sys
-import os
-os.environ.pop("QT_STYLE_OVERRIDE", None)
+from __future__ import annotations
+
 import json
-import socket
-from PySide6.QtWidgets import QApplication, QWidget
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF
-from PySide6.QtGui import QPainter, QPen, QColor, QPainterPath, QIcon, QImage
-from PySide6.QtSvg import QSvgRenderer
 import logging
+import os
 import signal
-import math
+import socket
+import sys
+import time
 
-SOCKET_PATH = "/tmp/dialpad.sock"
+os.environ.pop("QT_STYLE_OVERRIDE", None)
+
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+)
+from PySide6.QtGui import QColor, QGuiApplication, QPainter
+from PySide6.QtWidgets import QApplication, QWidget
+
+from dialpad_ring import (
+    PADDING,
+    RingSettings,
+    RingState,
+    load_ring_settings,
+    paint_ring,
+)
+from dialpad_shared import SOCKET_PATH
 
 SYSTEMD_JOURNAL_AVAILABLE = False
 try:
     from systemd.journal import JournalHandler
+
     SYSTEMD_JOURNAL_AVAILABLE = True
 except ImportError:
     pass
 
-# Logging setup
 logging.basicConfig(
-    format='%(asctime)s %(levelname)s %(message)s',
-    level=os.environ.get('LOG', 'INFO')
+    format="%(asctime)s %(levelname)s %(message)s",
+    level=os.environ.get("LOG", "INFO"),
 )
-log = logging.getLogger('asus-dialpad-driver-ui')
+log = logging.getLogger("asus-dialpad-driver-ui")
 if SYSTEMD_JOURNAL_AVAILABLE:
     log.addHandler(JournalHandler())
 
-BOX_WIDTH = 275
-BOX_HEIGHT = 275
 
-CIRCLE_DIAMETER = 1400
-CENTER_BUTTON_DIAMETER = 900
-
-COLOR_PROGRESS = QColor("#a5988a")
-COLOR_OUTER_BG = QColor("#0e131b")
-COLOR_CENTER_BG = QColor("#212535")
-COLOR_CENTER_BG_PRESSED = QColor("#a5988a")
-COLOR_CENTER_FONT = "#b9bab9"
-COLOR_CENTER_PRESSED_FONT = COLOR_CENTER_BG
-
-class FloatingWindow(QWidget):
-    def __init__(self):
+class RingOverlay(QWidget):
+    def __init__(self) -> None:
         super().__init__()
 
-        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            # Without bypassing the window manager, GNOME/XWayland overrides
+            # move() and puts the ring at its default cascade position.
+            | Qt.BypassWindowManagerHint
+        )
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedSize(BOX_WIDTH, BOX_HEIGHT)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setWindowTitle("ASUS DialPad")
 
-        self.drag_enabled = False
-        self.drag_position = None
+        self.settings = load_ring_settings()
+        self.state = RingState()
+        self._fade = 0.0
+        self._preview_until = 0.0
+        self._preview_state: RingState | None = None
+        self._preview_previous_settings: RingSettings | None = None
+        self._socket: socket.socket | None = None
+        self._buffer = ""
 
-        if os.path.exists(SOCKET_PATH):
-            os.remove(SOCKET_PATH)
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self.sock.bind(SOCKET_PATH)
-        self.sock.setblocking(False)
-        log.info(f"Listening on {SOCKET_PATH}")
+        self._fade_animation = QPropertyAnimation(self, b"fade", self)
+        self._fade_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade_animation.finished.connect(self._on_fade_finished)
 
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.read_socket)
-        self.timer.start(50)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._evaluate_visibility)
 
-        self.buffer = ""
-        self.enabled = False
-        self.title = ""
-        self.icons = []
-        self.titles = []
-        self.center_pressed = False
-        self.value = None
-        self.value_angle_start = None
-        self.unit = None
-        self.value_show_only_progress = True
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(self._end_preview)
 
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.drag_enabled = not self.drag_enabled
+        self._apply_settings()
+        self.hide()
+        self._init_socket()
 
-            if self.drag_enabled:
-                self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            else:
-                self.drag_position = None
+        self._socket_timer = QTimer(self)
+        self._socket_timer.timeout.connect(self._read_socket)
+        self._socket_timer.start(30)
 
-            event.accept()
+        log.info("DialPad ring overlay initialized")
 
-    def mousePressEvent(self, event):
-        if self.drag_enabled and event.button() == Qt.LeftButton:
-            self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
+    # -- Qt animated property ------------------------------------------------
 
-    def mouseMoveEvent(self, event):
-        if self.drag_enabled and self.drag_position is not None:
-            self.move(event.globalPosition().toPoint() - self.drag_position)
-            event.accept()
-            
-    def read_socket(self):
+    def _get_fade(self) -> float:
+        return self._fade
+
+    def _set_fade(self, value: float) -> None:
+        self._fade = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    fade = Property(float, _get_fade, _set_fade)
+
+    # -- settings / position -------------------------------------------------
+
+    def _apply_settings(self, reload_from_disk: bool = True) -> None:
+        if reload_from_disk:
+            self.settings = load_ring_settings()
+        dimension = self.settings.size + PADDING * 2
+        self.setFixedSize(dimension, dimension)
+        self._position_window()
+        self._fade_animation.setDuration(max(0, self.settings.fade_duration))
+        self.update()
+
+    def _reload_settings(self) -> None:
+        self._apply_settings()
+        self._evaluate_visibility()
+
+    def _target_screen(self):
+        screens = QGuiApplication.screens()
+        if not screens:
+            return None
+        index = self.settings.monitor
+        if 0 <= index < len(screens):
+            return screens[index]
+        return QGuiApplication.primaryScreen() or screens[0]
+
+    def _position_window(self) -> None:
+        screen = self._target_screen()
+        if screen is None:
+            return
+        geometry = screen.availableGeometry()
+        width = self.width()
+        height = self.height()
+        anchor = self.settings.anchor
+
+        if anchor == "center":
+            x = geometry.center().x() - width // 2
+            y = geometry.center().y() - height // 2
+        elif anchor == "top_left":
+            x = geometry.left() + 18
+            y = geometry.top() + 18
+        elif anchor == "top_right":
+            x = geometry.right() - width - 18
+            y = geometry.top() + 18
+        elif anchor == "bottom_left":
+            x = geometry.left() + 18
+            y = geometry.bottom() - height - 18
+        elif anchor == "bottom_right":
+            x = geometry.right() - width - 18
+            y = geometry.bottom() - height - 18
+        else:  # custom means "relative to the center"
+            x = geometry.center().x() - width // 2
+            y = geometry.center().y() - height // 2
+
+        x += self.settings.offset_x
+        y += self.settings.offset_y
+        x = max(geometry.left(), min(x, geometry.right() - width + 1))
+        y = max(geometry.top(), min(y, geometry.bottom() - height + 1))
+        self.move(x, y)
+
+    # -- socket --------------------------------------------------------------
+
+    def _init_socket(self) -> None:
         try:
-            data, _ = self.sock.recvfrom(1024)
-            self.buffer += data.decode()
-        except BlockingIOError:
-            return
-        except Exception as e:
-            log.exception(f"Socket error")
-            return
+            if os.path.exists(SOCKET_PATH):
+                os.unlink(SOCKET_PATH)
+            self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self._socket.bind(SOCKET_PATH)
+            self._socket.setblocking(False)
+            log.info("Listening on %s", SOCKET_PATH)
+        except Exception:
+            log.exception("Could not bind UI socket %s", SOCKET_PATH)
+            self._socket = None
 
-        while "}" in self.buffer:
-            idx = self.buffer.find("}") + 1
-            chunk = self.buffer[:idx]
-            self.buffer = self.buffer[idx:]
+    def _read_socket(self) -> None:
+        if self._socket is None:
+            return
+        while True:
             try:
-                obj = json.loads(chunk)
-                log.debug(obj)
-                enabled = obj.get("enabled", None)
+                data, _ = self._socket.recvfrom(65535)
+            except BlockingIOError:
+                break
+            except OSError:
+                # The socket is closed during normal service shutdown.
+                break
+            except Exception:
+                log.exception("Socket receive error")
+                break
+            if not data:
+                continue
+            self._buffer += data.decode("utf-8", errors="replace")
+            while "\n" in self._buffer:
+                line, self._buffer = self._buffer.split("\n", 1)
+                line = line.strip()
+                if line:
+                    self._handle_line(line)
+            # Backward compatibility with senders that do not add a newline.
+            if self._buffer and self._buffer.lstrip().startswith("{"):
+                try:
+                    obj = json.loads(self._buffer)
+                except json.JSONDecodeError:
+                    continue
+                self._buffer = ""
+                self._handle_message(obj)
 
-                if enabled is not None:
-                    self.enabled = enabled
+    def _handle_line(self, line: str) -> None:
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            log.debug("Ignoring malformed socket message: %r", line[:200])
+            return
+        if isinstance(message, dict):
+            self._handle_message(message)
 
-                    if self.enabled:
-                        self.show()
-                    else:
-                        self.hide()
-
-                value = obj.get("value", None)
-                value_angle_start = obj.get("value_angle_start", None)
-                unit = obj.get("unit", None)
-                input = obj.get("input", None)
-                if input == "center":
-                    self.center_pressed = value
-
-                    # If was any progress - reset value display
-                    if self.value_show_only_progress is True:
-                        self.value = None
-                        self.value_angle_start = None
-                        self.unit = None
-                else:
-                    self.center_pressed = False
-                    self.value = value
-                    self.value_angle_start = value_angle_start
-                    self.unit = unit
-
-                value_show_only_progress = obj.get("value_show_only_progress", None)
-                self.value_show_only_progress = value_show_only_progress
-
-                titles = obj.get("titles", [])
-                if isinstance(titles, list):
-                    self.titles = titles
-
-                icons = obj.get("icons", [])
-                if isinstance(icons, list):
-                    self.icons = icons
-
-                title = obj.get("title", None)
-                self.title = title
-
-                self.update()
-
-            except json.JSONDecodeError:
-                pass
-
-    def draw_svg_icon(self, painter, svg_path, rect, color: QColor):
-        if not os.path.isfile(svg_path):
+    def _handle_message(self, message: dict) -> None:
+        if message.get("settings_changed"):
+            if self._preview_state is not None:
+                self._preview_timer.stop()
+                self._end_preview()
+            self._reload_settings()
             return
 
-        renderer = QSvgRenderer(svg_path)
-        if not renderer.isValid():
+        if message.get("preview"):
+            self._start_preview(message)
             return
 
-        size = renderer.defaultSize()
-        if size.isEmpty():
+        if message.get("ping"):
             return
 
-        scale = min(
-            rect.width() / size.width(),
-            rect.height() / size.height()
+        changed = False
+        if "enabled" in message:
+            self.state.enabled = bool(message.get("enabled"))
+            if not self.state.enabled:
+                self.state.clear_interaction()
+            changed = True
+
+        if "mode" in message:
+            mode = str(message.get("mode") or "single")
+            mode = "selector" if mode == "selector" else "single"
+            if mode != self.state.mode:
+                self.state.finger_angle = None
+                self.state.progress_angle = None
+                self.state.value = None
+                self.state.value_angle_start = None
+            self.state.mode = mode
+            changed = True
+
+        if "titles" in message:
+            titles = message.get("titles")
+            self.state.titles = list(titles) if isinstance(titles, list) else []
+            changed = True
+
+        if "icons" in message:
+            icons = message.get("icons")
+            self.state.icons = list(icons) if isinstance(icons, list) else []
+            changed = True
+
+        if "title" in message:
+            title = message.get("title")
+            self.state.title = None if title is None else str(title)
+            changed = True
+
+        if "slice_count" in message:
+            try:
+                self.state.slice_count = max(0, int(message.get("slice_count") or 0))
+            except (TypeError, ValueError):
+                self.state.slice_count = 0
+            changed = True
+
+        if "finger_angle" in message:
+            value = message.get("finger_angle")
+            try:
+                self.state.finger_angle = None if value is None else float(value) % 360.0
+            except (TypeError, ValueError):
+                self.state.finger_angle = None
+            changed = True
+
+        if "progress_angle" in message:
+            value = message.get("progress_angle")
+            try:
+                self.state.progress_angle = None if value is None else float(value)
+            except (TypeError, ValueError):
+                self.state.progress_angle = None
+            changed = True
+
+        if "touch" in message:
+            self.state.touch = bool(message.get("touch"))
+            changed = True
+
+        if message.get("input") == "center":
+            self.state.center_pressed = bool(message.get("value"))
+            if not self.state.center_pressed and self.state.value_show_only_progress:
+                self.state.value = None
+                self.state.value_angle_start = None
+                self.state.unit = None
+            changed = True
+        elif "value" in message or "value_angle_start" in message:
+            if "value" in message:
+                self.state.value = message.get("value")
+            if "value_angle_start" in message:
+                self.state.value_angle_start = message.get("value_angle_start")
+            if "unit" in message:
+                self.state.unit = message.get("unit")
+            if "value_show_only_progress" in message:
+                self.state.value_show_only_progress = bool(message.get("value_show_only_progress"))
+            elif message.get("input") in {"clockwise", "counterclockwise"}:
+                self.state.value_show_only_progress = False
+            changed = True
+
+        if changed:
+            if self.state.touch:
+                self._hide_timer.stop()
+            self._evaluate_visibility()
+            self.update()
+
+    # -- preview -------------------------------------------------------------
+
+    def _start_preview(self, message: dict) -> None:
+        preview = RingState(
+            enabled=True,
+            mode="selector",
+            touch=True,
+            title="Громкость",
+            titles=["Громкость", "Яркость", "Прокрутка", "Редактор"],
+            icons=[None, None, None, None],
+            slice_count=4,
+            finger_angle=45,
+            progress_angle=62,
+            value=45,
+            value_angle_start=0,
+            unit="%",
+            value_show_only_progress=False,
         )
+        if message.get("title") is not None:
+            preview.title = str(message.get("title"))
+        if isinstance(message.get("titles"), list):
+            preview.titles = list(message.get("titles"))
+        if isinstance(message.get("icons"), list):
+            preview.icons = list(message.get("icons"))
+        if message.get("mode") in {"single", "selector"}:
+            preview.mode = str(message.get("mode"))
+        if message.get("value") is not None:
+            preview.value = message.get("value")
+        if message.get("unit") is not None:
+            preview.unit = str(message.get("unit"))
 
-        img_w = int(size.width() * scale)
-        img_h = int(size.height() * scale)
+        preview_settings = message.get("settings")
+        if isinstance(preview_settings, dict):
+            if self._preview_previous_settings is None:
+                self._preview_previous_settings = load_ring_settings()
+            self.settings = RingSettings.from_dict(preview_settings)
+            self._apply_settings(reload_from_disk=False)
 
-        image = QImage(
-            img_w,
-            img_h,
-            QImage.Format_ARGB32_Premultiplied
-        )
-        image.fill(Qt.transparent)
+        self._preview_state = preview
+        self._preview_until = time.monotonic() + 4.0
+        self._preview_timer.start(4000)
+        self._show_ring()
 
-        p = QPainter(image)
-        p.setRenderHint(QPainter.Antialiasing)
-        renderer.render(p)
-        p.setCompositionMode(QPainter.CompositionMode_SourceIn)
-        p.fillRect(image.rect(), color)
-        p.end()
+    def _end_preview(self) -> None:
+        self._preview_state = None
+        self._preview_until = 0.0
+        if self._preview_previous_settings is not None:
+            self.settings = self._preview_previous_settings
+            self._preview_previous_settings = None
+            self._apply_settings(reload_from_disk=False)
+        self._evaluate_visibility()
 
-        x = rect.x() + (rect.width() - img_w) / 2
-        y = rect.y() + (rect.height() - img_h) / 2
+    # -- visibility ----------------------------------------------------------
 
-        painter.drawImage(QPointF(x, y), image)
+    def _effective_state(self) -> RingState:
+        return self._preview_state if self._preview_state is not None else self.state
 
-    def paintEvent(self, event):
-
-        if not self.enabled:
+    def _evaluate_visibility(self) -> None:
+        state = self._effective_state()
+        if state is None:
             return
 
+        if self._preview_state is not None:
+            self._show_ring()
+            return
+
+        if not state.enabled:
+            self._hide_ring()
+            return
+
+        if not self.settings.enabled or self.settings.visibility == "never":
+            self._hide_ring()
+            return
+
+        if self.settings.hide_single_action and state.mode != "selector":
+            self._hide_ring()
+            return
+
+        if self.settings.visibility == "always":
+            self._show_ring()
+            return
+
+        if state.touch or state.center_pressed:
+            self._hide_timer.stop()
+            self._show_ring()
+            return
+
+        # Keep the ring visible for a moment after the finger is lifted or a
+        # short contact gap.  This also masks brief jumps at the circle edge.
+        if self.isVisible():
+            if not self._hide_timer.isActive():
+                self._hide_timer.start(1200)
+            return
+
+        self._hide_ring()
+
+    def _show_ring(self) -> None:
+        self._hide_timer.stop()
+        if not self.isVisible():
+            self._position_window()
+            self.show()
+            # Some XWayland setups apply the position only after mapping.
+            self._position_window()
+        if self.settings.fade_duration <= 0:
+            self._fade_animation.stop()
+            self._set_fade(1.0)
+            return
+        if self._fade >= 0.99:
+            return
+        self._fade_animation.stop()
+        self._fade_animation.setStartValue(self._fade)
+        self._fade_animation.setEndValue(1.0)
+        self._fade_animation.start()
+
+    def _hide_ring(self) -> None:
+        self._hide_timer.stop()
+        if not self.isVisible():
+            self._set_fade(0.0)
+            return
+        if self.settings.fade_duration <= 0:
+            self._fade_animation.stop()
+            self._set_fade(0.0)
+            self.hide()
+            return
+        if self._fade <= 0.01:
+            self.hide()
+            return
+        self._fade_animation.stop()
+        self._fade_animation.setStartValue(self._fade)
+        self._fade_animation.setEndValue(0.0)
+        self._fade_animation.start()
+
+    def _on_fade_finished(self) -> None:
+        if self._fade <= 0.01:
+            self.hide()
+
+    # -- painting ------------------------------------------------------------
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-
-        # Clean up
         painter.setCompositionMode(QPainter.CompositionMode_Source)
         painter.fillRect(self.rect(), Qt.transparent)
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
 
-        pen = QPen(COLOR_OUTER_BG)
-        pen.setWidth(1)
-        painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
+        state = self._effective_state()
+        if state is None or self._fade <= 0.001:
+            return
+        rect = QRectF(PADDING, PADDING, self.settings.size, self.settings.size)
+        paint_ring(painter, rect, state, self.settings, self._fade)
 
-        margin = 20
-        available_width = self.width() - 2*margin
-        available_height = self.height() - 50 - 2*margin
-        max_diameter = min(available_width, available_height)
 
-        scale = min(1.0, max_diameter / CIRCLE_DIAMETER)
-
-        outer_d = CIRCLE_DIAMETER * scale
-        center_d = CENTER_BUTTON_DIAMETER * scale
-
-        outer_rect = QRectF(
-            (self.width() - outer_d) / 2,
-            50 + (available_height - outer_d) / 2,
-            outer_d,
-            outer_d
+def main() -> int:
+    try:
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
+    except Exception:
+        pass
 
-        angle_step = 360 / 100
-        for i in range(100):
-            start_angle = i * angle_step
-            painter.drawArc(outer_rect, int(start_angle*16), int(angle_step*16))
-
-        pen.setWidth(1)
-        painter.setPen(Qt.NoPen)
-        if self.center_pressed:
-            painter.setBrush(COLOR_CENTER_BG_PRESSED)
-        else:
-            painter.setBrush(COLOR_CENTER_BG)
-
-        center_rect = QRectF(
-            (self.width() - center_d) / 2,
-            50 + (available_height - center_d) / 2,
-            center_d,
-            center_d
-        )
-        painter.drawEllipse(center_rect)
-
-        if self.value is not None:
-            try:
-                progress = float(self.value)
-            except ValueError:
-                progress = 0.0
-
-            progress = max(min(progress, 100.0), -100.0)
-            span_angle = -360.0 * (progress / 100.0)
-
-            if self.value_angle_start is not None:
-                qt_start_angle = -(self.value_angle_start - 90)
-            else:
-                qt_start_angle = 0
-
-            path = QPainterPath()
-            path.moveTo(outer_rect.center())
-            path.arcTo(outer_rect, qt_start_angle, span_angle)
-            path.closeSubpath()
-
-            hole = QPainterPath()
-            hole.addEllipse(center_rect)
-
-            ring = path.subtracted(hole)
-
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(COLOR_PROGRESS)
-            painter.drawPath(ring)
-
-        if hasattr(self, 'title') and self.title:
-            if self.center_pressed:
-                painter.setPen(COLOR_CENTER_PRESSED_FONT)
-            else:
-                painter.setPen(COLOR_CENTER_FONT)
-            font = painter.font()
-            font.setPointSizeF(center_d * 0.09)
-            painter.setFont(font)
-            painter.drawText(center_rect, Qt.AlignCenter, self.title)
-
-        if self.value is not None and self.value_show_only_progress is not True:
-            if self.center_pressed:
-                painter.setPen(COLOR_CENTER_PRESSED_FONT)
-            else:
-                painter.setPen(COLOR_CENTER_FONT)
-            font = painter.font()
-            font.setPointSizeF(center_d * 0.09)
-            painter.setFont(font)
-
-            value_rect = QRectF(
-                center_rect.x(),
-                center_rect.y() + center_d * 0.25,
-                center_rect.width(),
-                center_rect.height()
-            )
-            if self.unit is not None:
-                painter.drawText(value_rect, Qt.AlignCenter, str(self.value) + str(self.unit))
-            else:
-                painter.drawText(value_rect, Qt.AlignCenter, str(self.value))
-
-        if hasattr(self, 'titles') and self.titles and type(self.titles) is list and len(self.titles) > 0:
-
-            slice_angle = 360 / len(self.titles)
-
-            font = painter.font()
-            font.setPointSizeF(center_d * 0.08)
-            painter.setFont(font)
-
-            active_title = getattr(self, 'title', None)
-            active_index = -1
-            if active_title:
-                try:
-                    active_index = self.titles.index(active_title)
-                except ValueError:
-                    active_index = -1
-
-            for idx in range(len(self.titles)):
-                title_text = self.titles[idx] if idx < len(self.titles) else None
-
-                start_angle = idx * slice_angle
-                span_angle = slice_angle
-
-                # segment
-                path = QPainterPath()
-                path.moveTo(outer_rect.center())
-                path.arcTo(outer_rect, -start_angle, span_angle)
-                path.closeSubpath()
-
-                center_rect = QRectF(
-                    (self.width() - center_d) / 2,
-                    50 + (self.height() - 50 - 2*20 - center_d) / 2,
-                    center_d,
-                    center_d
-                )
-                hole = QPainterPath()
-                hole.addEllipse(center_rect)
-                segment_path = path.subtracted(hole)
-
-                if idx == active_index:
-                    painter.setBrush(COLOR_PROGRESS)
-                else:
-                    painter.setBrush(Qt.NoBrush)
-
-                painter.setPen(QPen(COLOR_OUTER_BG, 1))
-                painter.drawPath(segment_path)
-
-                # text
-                has_icon = (
-                    hasattr(self, 'icons')
-                    and idx < len(self.icons)
-                    and self.icons[idx]
-                )
-
-                if title_text and not has_icon:
-                    angle_deg = start_angle + span_angle / 2
-                    angle_rad = math.radians(angle_deg - 90)
-                    radius = outer_d / 2 + 10
-                    x = outer_rect.center().x() + radius * math.cos(angle_rad)
-                    y = outer_rect.center().y() + radius * math.sin(angle_rad)
-
-                    text_rect = QRectF(
-                        x - center_d * 0.2,
-                        y - center_d * 0.1,
-                        center_d * 0.4,
-                        center_d * 0.2
-                    )
-
-                    if idx == active_index:
-                        painter.setPen(COLOR_CENTER_PRESSED_FONT)
-                    else:
-                        painter.setPen(COLOR_CENTER_FONT)
-
-                    painter.drawText(text_rect, Qt.AlignCenter, title_text)
-
-        if hasattr(self, 'icons') and type(self.icons) is list and len(self.icons) > 0:
-            slice_angle = 360 / len(self.icons)
-
-            active_title = getattr(self, 'title', None)
-            active_index = -1
-            if active_title:
-                try:
-                    active_index = self.titles.index(active_title)
-                except ValueError:
-                    pass
-
-            for idx in range(len(self.icons)):
-                icon = self.icons[idx]
-                if not icon:
-                    continue
-
-                start_angle = idx * slice_angle
-                span_angle = slice_angle
-
-                angle_deg = start_angle + span_angle / 2
-                angle_rad = math.radians(angle_deg - slice_angle)
-                radius = outer_d / 2 + 10
-
-                x = outer_rect.center().x() + radius * math.cos(angle_rad)
-                y = outer_rect.center().y() + radius * math.sin(angle_rad)
-
-                icon_size = center_d * 0.17
-
-                ux = math.cos(angle_rad)
-                uy = math.sin(angle_rad)
-
-                radius_inner = radius * 0.74
-
-                x = outer_rect.center().x() + radius_inner * ux
-                y = outer_rect.center().y() + radius_inner * uy
-
-                icon_rect = QRectF(
-                    x - icon_size / 2,
-                    y - icon_size / 2,
-                    icon_size,
-                    icon_size
-                )
-
-                is_active = (idx == active_index)
-
-                icon_color = QColor(COLOR_CENTER_FONT)
-                if is_active:
-                    icon_color = QColor(COLOR_CENTER_PRESSED_FONT)
-
-                # SVG icon
-                if isinstance(icon, str) and icon.endswith(".svg") and os.path.isfile(icon):
-                    self.draw_svg_icon(painter, icon, icon_rect, icon_color)
-
-                else:
-                    qicon = QIcon.fromTheme(icon)
-                    if not qicon.isNull():
-                        pixmap = qicon.pixmap(
-                            int(icon_size),
-                            int(icon_size)
-                        )
-
-                        painter.save()
-                        painter.drawPixmap(icon_rect.topLeft(), pixmap)
-                        painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
-                        painter.fillRect(icon_rect, icon_color)
-                        painter.restore()
-
-
-def signal_handler(sig, frame):
-    log.info("Exiting...")
-    app.quit()
-
-if __name__ == "__main__":
     app = QApplication(sys.argv)
-    window = FloatingWindow()
+    app.setApplicationName("ASUS DialPad Ring")
+    app.setQuitOnLastWindowClosed(False)
+
+    window = RingOverlay()
+    window.show()
+    window.hide()
+
+    def shutdown(*_args) -> None:
+        log.info("Exiting ring overlay")
+        window._socket_timer.stop()
+        if window._socket is not None:
+            try:
+                window._socket.close()
+            except Exception:
+                pass
+        try:
+            if os.path.exists(SOCKET_PATH):
+                os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
+        app.quit()
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
 
     try:
-        signal.signal(signal.SIGINT, lambda sig, frame: app.quit())
-
-        sys.exit(app.exec())
+        return app.exec()
     except KeyboardInterrupt:
-        log.info("Exiting main application.")
+        shutdown()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

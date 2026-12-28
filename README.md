@@ -34,6 +34,32 @@ If you find this project useful, please do not forget to give it a [![GitHub sta
 - Support for own icons in `.svg` format
 - Double-clicking by left mouse button unlocks / locks the element position allowing it to be moved across the screen
 
+## Graphical settings and ring overlay
+
+This branch adds a PySide6 settings application and a redesigned always-on-top
+ring overlay:
+
+- Holding the top-right touchpad icon normally (default 1s) toggles DialPad.
+  Holding it longer (default 3s, configurable) opens the graphical settings.
+- Settings pages: General, Ring, Actions/shortcuts, About. Everything that was
+  previously edited in `dialpad_dev` or layout files is available in the UI:
+  activation times, center dwell delay, inactivity timeout, co-activator keys,
+  rotation threshold, ring visibility/style/colors/position/size, and shortcut
+  profiles with app matching, single/selector mode, functions, actions, key
+  capture and commands.
+- `ring.json` stores ring appearance and position. `shortcuts.json` stores user
+  shortcut overrides; deleting it falls back to the Python layout.
+- Selector mode is used without lifting the finger: move from the center into a
+  sector to select a function, rotate to change its value, move back to the
+  center to return to the function wheel. Disabled functions stay in settings
+  but are not shown in the ring.
+- The ring is click-through, hidden on startup, and can be limited to touches
+  or single-action mode.
+- The `proartpx13` layout matches the ProArt PX13 touchpad (`093A:3034`) with
+  its larger DialPad circle.
+- Launch settings manually with:
+  `python3 dialpad_settings.py --config-dir /usr/share/asus-dialpad-driver`
+
 ## Features
 
 - Driver during installation collects anonymous data with goal improve driver (e.g. automatic layout detection or [for kernel driver development](https://lookerstudio.google.com/u/0/reporting/a9ed8ed9-a0d7-42bd-96e9-57daed8697b1/page/p_e0hnu8md0d); data are publicly available [here](https://lookerstudio.google.com/s/gaK2TftgZqM), you can provide used config using `$ bash install_config_send_anonymous_report.sh`)
