@@ -1956,6 +1956,7 @@ def listen_touchpad_events():
             active_mt_slots: set[int] = set()
             slot_positions: dict[int, tuple[int | None, int | None]] = {}
             dial_slot: int | None = None
+            mt_tracking_seen = False
 
             touch_x, touch_y = None, None
             finger_detected = False  # Track finger presence
@@ -2024,6 +2025,7 @@ def listen_touchpad_events():
                 if event.matches(EV_ABS.ABS_MT_SLOT):
                     current_mt_slot = event.value
                 elif event.matches(EV_ABS.ABS_MT_TRACKING_ID):
+                    mt_tracking_seen = True
                     if event.value == -1:
                         active_mt_slots.discard(current_mt_slot)
                         slot_positions.pop(current_mt_slot, None)
@@ -2116,10 +2118,13 @@ def listen_touchpad_events():
 
                     elif event.value == 0:  # Finger up
                         if dial_slot is not None and (
-                            len(active_mt_slots) > 1 or multi_touch_guard
+                            mt_tracking_seen
+                            or len(active_mt_slots) > 1
+                            or multi_touch_guard
                         ):
-                            # The dial finger is still down; this is only a
-                            # tool transition caused by a second contact.
+                            # The dial finger is still down according to the
+                            # MT tracking IDs; this is only a tool transition
+                            # caused by a second contact (palm/thumb).
                             continue
                         finger_detected = False
                         touch_start_time = None  # Reset the touch start time
