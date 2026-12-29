@@ -55,6 +55,9 @@ ring overlay:
   but are not shown in the ring.
 - The ring is click-through, hidden on startup, and can be limited to touches
   or single-action mode.
+- On Wayland compositors (including Hyprland) the overlay uses XWayland when
+  available, so it can stay above all windows, be positioned freely and pass
+  all mouse/touchpad input through to the window underneath.
 - The `proartpx13` layout matches the ProArt PX13 touchpad (`093A:3034`) with
   its larger DialPad circle.
 - Launch settings manually with:

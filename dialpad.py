@@ -3081,8 +3081,8 @@ def cleanup():
         if sock:
             sock.close()
 
-        if os.path.exists(SOCKET_PATH):
-            os.unlink(SOCKET_PATH)
+        # /tmp/dialpad.sock is owned by dialpad_ui.py; the driver only sends
+        # to it. Unlinking it here would break the running overlay.
 
         log.info("Clean up finished")
     except:

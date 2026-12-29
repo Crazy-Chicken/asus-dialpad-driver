@@ -13,6 +13,52 @@ import time
 
 os.environ.pop("QT_STYLE_OVERRIDE", None)
 
+
+def _configure_overlay_platform() -> None:
+    """Use XWayland on Wayland compositors (including Hyprland).
+
+    Native Wayland does not allow a regular client to position itself or stay
+    above all windows without a layer-shell protocol.  XWayland with
+    override-redirect windows gives exactly the click-through overlay needed
+    here.  If no X11 display is available, keep Qt's default platform.
+    """
+
+    forced = os.environ.get("DIALPAD_UI_PLATFORM")
+    if forced:
+        os.environ["QT_QPA_PLATFORM"] = forced
+        return
+
+    display = os.environ.get("DISPLAY", "")
+    x_sockets = []
+    try:
+        import glob
+
+        x_sockets = sorted(glob.glob("/tmp/.X11-unix/X*"))
+        socket_numbers = {
+            os.path.basename(path)[1:]
+            for path in x_sockets
+            if os.path.basename(path)[1:].isdigit()
+        }
+    except Exception:
+        socket_numbers = set()
+
+    if display.startswith(":"):
+        number = display[1:].split(".")[0]
+        if number.isdigit() and number not in socket_numbers:
+            display = ""
+    elif not display and socket_numbers:
+        number = sorted(socket_numbers, key=lambda value: int(value))[0]
+        display = f":{number}"
+        os.environ["DISPLAY"] = display
+
+    if display:
+        # xcb is required for override-redirect positioning and
+        # WindowStaysOnTopHint on Wayland compositors such as Hyprland.
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+
+_configure_overlay_platform()
+
 from PySide6.QtCore import (
     Property,
     QEasingCurve,
