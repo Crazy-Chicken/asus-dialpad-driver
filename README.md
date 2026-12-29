@@ -58,6 +58,12 @@ ring overlay:
 - On Wayland compositors (including Hyprland) the overlay uses XWayland when
   available, so it can stay above all windows, be positioned freely and pass
   all mouse/touchpad input through to the window underneath.
+- While a finger is controlling DialPad the raw touchpad device is grabbed
+  exclusively, so the pointer cannot move around the screen and secondary
+  contacts (palm/thumb) are ignored.
+- Selector hysteresis and a center dwell timeout keep a function selected while
+  rotating near the inner/outer ring edge; returning to the center deliberately
+  opens the function wheel again.
 - The `proartpx13` layout matches the ProArt PX13 touchpad (`093A:3034`) with
   its larger DialPad circle.
 - Launch settings manually with:

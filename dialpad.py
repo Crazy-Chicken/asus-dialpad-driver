@@ -150,6 +150,7 @@ center_dwell_time = 0.20
 dialpad_touch_active = False
 settings_process = None
 touchpad_disabled_by_driver = False
+touchpad_grabbed_by_driver = False
 TOUCHPAD_DISABLE_MARKER = f"/tmp/.dialpad_touchpad_disabled_{os.getuid()}"
 
 if xdg_session_type == "x11":
@@ -1725,11 +1726,24 @@ def set_touchpad_prop_send_events(value):
 
 
 def disable_touchpad_for_dialpad():
-    global touchpad_disabled_by_driver
+    global touchpad_disabled_by_driver, touchpad_grabbed_by_driver
 
     if touchpad_disabled_by_driver:
         return
     touchpad_disabled_by_driver = True
+
+    # Grab the raw touchpad device.  This works on every compositor
+    # (Hyprland/Wayland included) and blocks pointer movement while the finger
+    # is controlling DialPad.  The kernel releases the grab automatically if
+    # the process dies.
+    try:
+        d_t.grab()
+        touchpad_grabbed_by_driver = True
+        log.debug("Touchpad grabbed exclusively for DialPad")
+        return
+    except Exception as e:
+        log.debug("Touchpad grab failed (%s), falling back to send-events", e)
+
     try:
         with open(TOUCHPAD_DISABLE_MARKER, "w") as marker:
             marker.write("1")
@@ -1739,7 +1753,7 @@ def disable_touchpad_for_dialpad():
 
 
 def restore_touchpad_after_dialpad():
-    global touchpad_disabled_by_driver
+    global touchpad_disabled_by_driver, touchpad_grabbed_by_driver
 
     if not touchpad_disabled_by_driver:
         # Even if this process did not disable it, remove a stale marker left
@@ -1752,7 +1766,17 @@ def restore_touchpad_after_dialpad():
             pass
         return
     touchpad_disabled_by_driver = False
-    set_touchpad_prop_send_events(1)
+
+    if touchpad_grabbed_by_driver:
+        touchpad_grabbed_by_driver = False
+        try:
+            d_t.ungrab()
+            log.debug("Touchpad ungrabbed after DialPad")
+        except Exception as e:
+            log.debug("Touchpad ungrab failed: %s", e)
+    else:
+        set_touchpad_prop_send_events(1)
+
     try:
         if os.path.exists(TOUCHPAD_DISABLE_MARKER):
             os.unlink(TOUCHPAD_DISABLE_MARKER)
@@ -1906,10 +1930,10 @@ def listen_touchpad_events():
 
             # Radial hysteresis prevents false centre/edge detections when the
             # finger moves along the inner or outer border of the ring.
-            center_enter_radius = center_button_radius * 0.75
-            center_exit_radius = center_button_radius * 1.20
+            center_enter_radius = center_button_radius * 0.55
+            center_exit_radius = center_button_radius * 1.10
             ring_enter_radius = circle_radius * 1.05
-            ring_exit_radius = circle_radius * 1.25
+            ring_exit_radius = circle_radius * 1.50
 
             # Define the bounds for the top-right icon
             top_right_icon_bounds = {
@@ -1930,6 +1954,7 @@ def listen_touchpad_events():
             multi_touch_guard = False
             current_mt_slot = 0
             active_mt_slots: set[int] = set()
+            slot_positions: dict[int, tuple[int | None, int | None]] = {}
             dial_slot: int | None = None
 
             touch_x, touch_y = None, None
@@ -1983,6 +2008,7 @@ def listen_touchpad_events():
                         (_dvalue(code) or 0) > 0 for code in multi_touch_keys
                     )
                     active_mt_slots.clear()
+                    slot_positions.clear()
                     current_mt_slot = 0
                     dial_slot = None
                     resync_wait_for_release = bool(d_t.value[EV_KEY.BTN_TOUCH] or d_t.value[EV_KEY.BTN_TOOL_FINGER])
@@ -2000,8 +2026,10 @@ def listen_touchpad_events():
                 elif event.matches(EV_ABS.ABS_MT_TRACKING_ID):
                     if event.value == -1:
                         active_mt_slots.discard(current_mt_slot)
+                        slot_positions.pop(current_mt_slot, None)
                         if dial_slot == current_mt_slot:
                             dial_slot = None
+                            finger_detected = False
                             touch_x, touch_y = None, None
                             _set_dial_touch_state(False)
                             if tap_disabled:
@@ -2039,6 +2067,10 @@ def listen_touchpad_events():
                 # Handle finger detection
                 if event.matches(EV_KEY.BTN_TOOL_FINGER):
                     if event.value == 1:  # Finger down
+                        if dial_slot is not None and touch_x is not None and touch_y is not None:
+                            # Secondary/palm contact; keep the dial finger.
+                            continue
+                        dial_slot = None
                         key_press_times[event.code] = time()
                         finger_detected = True
                         coactivator_blocked = False
@@ -2083,7 +2115,9 @@ def listen_touchpad_events():
                         log.debug("Finger detected.")
 
                     elif event.value == 0:  # Finger up
-                        if dial_slot is not None and len(active_mt_slots) > 1:
+                        if dial_slot is not None and (
+                            len(active_mt_slots) > 1 or multi_touch_guard
+                        ):
                             # The dial finger is still down; this is only a
                             # tool transition caused by a second contact.
                             continue
@@ -2097,6 +2131,7 @@ def listen_touchpad_events():
                         _set_dial_touch_state(False)
                         center_zone = ring_zone = False
                         dial_slot = None
+                        slot_positions.clear()
                         last_slice = None  # Reset the last slice
                         angle_start = None
                         angle_accumulator = 0.0
@@ -2142,14 +2177,35 @@ def listen_touchpad_events():
                 if event.matches(EV_ABS.ABS_MT_POSITION_X) or event.matches(
                     EV_ABS.ABS_MT_POSITION_Y
                 ):
+                    pos_x, pos_y = slot_positions.get(current_mt_slot, (None, None))
+                    if event.matches(EV_ABS.ABS_MT_POSITION_X):
+                        pos_x = event.value
+                    else:
+                        pos_y = event.value
+                    slot_positions[current_mt_slot] = (pos_x, pos_y)
+
                     if dial_slot is None:
-                        dial_slot = current_mt_slot
-                        log.debug("Selected MT slot %s for dial", dial_slot)
+                        candidates = []
+                        for slot, (sx, sy) in slot_positions.items():
+                            if sx is None or sy is None:
+                                continue
+                            sdx = sx - circle_center_x
+                            sdy = sy - circle_center_y
+                            sdist = math.sqrt(sdx * sdx + sdy * sdy)
+                            in_icon = (
+                                top_right_icon_bounds["x_min"] <= sx <= top_right_icon_bounds["x_max"]
+                                and top_right_icon_bounds["y_min"] <= sy <= top_right_icon_bounds["y_max"]
+                            )
+                            if sdist <= ring_enter_radius or in_icon:
+                                candidates.append((sdist, slot))
+                        if candidates:
+                            _, dial_slot = min(candidates)
+                            finger_detected = True
+                            touch_x, touch_y = slot_positions[dial_slot]
+                            log.debug("Selected MT slot %s for dial", dial_slot)
+
                     if current_mt_slot == dial_slot:
-                        if event.matches(EV_ABS.ABS_MT_POSITION_X):
-                            touch_x = event.value
-                        else:
-                            touch_y = event.value
+                        touch_x, touch_y = pos_x, pos_y
 
                 # Check if the touch is in the top-right icon bounds.  The
                 # actual hold evaluation is done after every input event so a
